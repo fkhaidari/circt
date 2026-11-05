@@ -887,8 +887,7 @@ void FIRRTLModuleLowering::lowerFileHeader(CircuitOp op,
 
   // Helper function to emit #ifndef guard.
   auto emitGuard = [&](const char *guard, llvm::function_ref<void(void)> body) {
-    sv::IfDefOp::create(
-        b, guard, [] {}, body);
+    sv::IfDefOp::create(b, guard, [] {}, body);
   };
 
   if (state.usedFileDescriptorLib)
@@ -1252,6 +1251,7 @@ FIRRTLModuleLowering::lowerExtModule(FExtModuleOp oldModule,
       builder, oldModule.getLoc(), nameAttr, ports, verilogName, parameters);
   SymbolTable::setSymbolVisibility(newModule,
                                    SymbolTable::getSymbolVisibility(oldModule));
+  newModule.setSourceNameAttr(oldModule.getSourceNameAttr());
 
   bool hasOutputPort =
       llvm::any_of(firrtlPorts, [&](auto p) { return p.isOutput(); });
@@ -1306,6 +1306,7 @@ sv::SVVerbatimModuleOp FIRRTLModuleLowering::lowerVerbatimExtModule(
       /*parameters=*/parameters ? parameters : builder.getArrayAttr({}),
       /*verilogName=*/verilogName.empty() ? StringAttr{}
                                           : builder.getStringAttr(verilogName));
+  newModule.setSourceNameAttr(oldModule.getSourceNameAttr());
 
   SymbolTable::setSymbolVisibility(newModule,
                                    SymbolTable::getSymbolVisibility(oldModule));
@@ -3287,8 +3288,7 @@ void FIRRTLLowering::addToAlwaysBlock(
       auto createIfOp = [&]() {
         // It is weird but intended. Here we want to create an empty sv.if
         // with an else block.
-        insideIfOp = sv::IfOp::create(
-            builder, reset, [] {}, [] {});
+        insideIfOp = sv::IfOp::create(builder, reset, [] {}, [] {});
       };
       if (resetStyle == sv::ResetType::AsyncReset) {
         sv::EventControl events[] = {clockEdge, resetEdge};
