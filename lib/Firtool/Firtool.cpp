@@ -160,7 +160,7 @@ addCHIRRTLToLowFIRRTLCircuitPasses(mlir::OpPassManager &cpm,
   if (opt.shouldConvertProbesToSignals())
     cpm.addPass(firrtl::createProbesToSignals());
 
-  cpm.addPass(firrtl::createInliner());
+  cpm.addPass(firrtl::createInliner({/*emitDebugInfo=*/opt.shouldEnableDebugInfo()}));
 
   cpm.nest<firrtl::FModuleOp>().addPass(firrtl::createLayerMerge());
 
@@ -222,7 +222,7 @@ addCHIRRTLToLowFIRRTLCircuitPasses(mlir::OpPassManager &cpm,
     cpm.addPass(firrtl::createIMDeadCodeElim());
     if (opt.shouldInlineInputOnlyModules()) {
       cpm.addPass(firrtl::createAnnotateInputOnlyModules());
-      cpm.addPass(firrtl::createInliner());
+      cpm.addPass(firrtl::createInliner({/*emitDebugInfo=*/opt.shouldEnableDebugInfo()}));
       cpm.nest<firrtl::FModuleOp>().addPass(createSimpleCanonicalizerPass());
     }
   }
