@@ -53,6 +53,10 @@ addPreprocessCircuitPasses(mlir::OpPassManager &cpm,
   cpm.nest<firrtl::ClassOp>().addPass(
       firrtl::createLowerIntrinsics(
           {/*emitDebugInfo=*/opt.shouldEnableDebugInfo()}));
+  // Without -g, the source class names of extmodules are dropped before Dedup.
+  if (!opt.shouldEnableDebugInfo())
+    pm.nest<firrtl::CircuitOp>().nest<firrtl::FExtModuleOp>().addPass(
+        firrtl::createLowerIntrinsics({/*emitDebugInfo=*/false}));
 
   if (opt.shouldEnableDebugInfo())
     cpm.addNestedPass<firrtl::FModuleOp>(
