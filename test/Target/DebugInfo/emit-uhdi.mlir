@@ -155,10 +155,12 @@ hw.module @Array(in %p: !hw.array<2xi3>) {
 
 // -----
 
-// An expression with no named signal is optimized out.
+// An expression that no signal holds is a `$op` expression. The profile is
+// named by the `expr` key.
 
+// CHECK:      "profiles":["expr"]
 // CHECK:      "bindings":[{"original":"Expr","generated":"Expr","vars":{
-// CHECK-SAME: "x":{"$optimized_out":true}}}]
+// CHECK-SAME: "x":{"$op":"^","args":["a","b"]}}}]
 hw.module @Expr(in %a: i8, in %b: i8) {
   dbg.moduleinfo "Expr"
   %x = comb.xor %a, %b : i8
@@ -197,14 +199,18 @@ hw.module @Top(in %in: i8) {
 
 // -----
 
-// An instance has no scope operand. An instance that an inlined module held
-// stays in the module it was inlined into (a v1 gap).
+// An instance with a `scope` operand belongs to that scope. Without one it
+// belongs to its module.
 
 // CHECK:      "original":{"Leaf":{"name":"Leaf","vars":{}},
-// CHECK-SAME: "Top":{"name":"Top","vars":{"mid":{"type":0},"leaf":{"type":1}}},
-// CHECK-SAME: "Mid":{"name":"Mid","vars":{}}}
+// CHECK-SAME: "Top":{"name":"Top","vars":{"mid":{"type":1},"top":{"type":0}}},
+// CHECK-SAME: "Mid":{"name":"Mid","vars":{"leaf":{"type":0}}}},
+// CHECK-SAME: "generated":{"Leaf":{},"Top":{}}
+// CHECK-SAME: "bindings":[{"original":"Leaf","generated":"Leaf","vars":{}},
 // CHECK-SAME: {"original":"Top","generated":"Top","vars":{
-// CHECK-SAME: "mid":{"$inline":["mid"]},"leaf":{"$inst":"mid_leaf","module":"Leaf"}}}
+// CHECK-SAME: "mid":{"$inline":["mid"]},"top":{"$inst":"top","module":"Leaf"}}},
+// CHECK-SAME: {"original":"Mid","generated":"Top","inline_path":["mid"],"vars":{
+// CHECK-SAME: "leaf":{"$inst":"mid_leaf","module":"Leaf"}}}]
 hw.module private @Leaf() {
   dbg.moduleinfo "Leaf" loc(unknown)
 } loc(unknown)
@@ -212,8 +218,35 @@ hw.module @Top() {
   dbg.moduleinfo "Top" loc(unknown)
   %mid = dbg.scope "mid", "Mid" loc(unknown)
   dbg.moduleinfo "Mid" scope %mid loc(unknown)
-  hw.instance "leaf" @Leaf() -> () {hw.verilogName = "mid_leaf"} loc(unknown)
+  hw.instance "leaf" @Leaf() -> () scope %mid {hw.verilogName = "mid_leaf"} loc(unknown)
+  hw.instance "top" @Leaf() -> () {hw.verilogName = "top"} loc(unknown)
 } loc(unknown)
+
+// -----
+
+// A literal is `$const` with all bits of its width; a zero-width value is
+// `$zero_width`. An unnamed sum is reconstructed from its operands.
+
+// CHECK:      "profiles":["expr"]
+// CHECK-SAME: "bindings":[{"original":"Lit","generated":"Lit","vars":{
+// CHECK-SAME: "k":{"$const":"0b0101"},
+// CHECK-SAME: "sum":{"$op":"+","args":["a","b"]},
+// CHECK-SAME: "op":{"$const":"0b01"},
+// CHECK-SAME: "none":{"$zero_width":true},
+// CHECK-SAME: "p":{"k":{"$const":"0b0101"},"sum":{"$op":"+","args":["a","b"]}}}}]
+hw.module @Lit(in %a: i8, in %b: i8) {
+  %c5_i4 = hw.constant 5 : i4
+  dbg.variable "k", %c5_i4 : i4
+  %sum = comb.add %a, %b : i8
+  dbg.variable "sum", %sum : i8
+  %c1_i2 = hw.constant 1 : i2
+  %e = dbg.enum %c1_i2, "Op", {Add = 0 : i2, Sub = 1 : i2} : i2
+  dbg.variable "op", %e : !dbg.enum
+  %c0_i0 = hw.constant 0 : i0
+  dbg.variable "none", %c0_i0 : i0
+  %p = dbg.struct {"k": %c5_i4, "sum": %sum} : i4, i8
+  dbg.variable "p", %p : !dbg.struct
+} loc("a.mlir":1:1)
 
 // -----
 
