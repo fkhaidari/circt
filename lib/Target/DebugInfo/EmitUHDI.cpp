@@ -231,6 +231,22 @@ static json::Object getExt(mlir::ArrayAttr params) {
   return std::move(*value->getAsObject());
 }
 
+static json::Object getExt(mlir::DictionaryAttr ext) {
+  json::Object result;
+  if (!ext)
+    return result;
+  for (auto entry : ext) {
+    auto text = cast<mlir::StringAttr>(entry.getValue()).getValue();
+    auto value = json::parse(text);
+    if (!value) {
+      llvm::consumeError(value.takeError());
+      continue;
+    }
+    result[entry.getName().getValue()] = std::move(*value);
+  }
+  return result;
+}
+
 /// Check that `params` holds the JSON that `getExt` expects.
 static mlir::LogicalResult checkExt(Operation *op, mlir::ArrayAttr params) {
   if (!params)
@@ -491,8 +507,9 @@ struct Var {
 struct Scope {
   /// The generated module that holds it.
   Operation *module;
-  /// The inlined instance; null for a module.
-  debug::ScopeOp scope;
+  /// The explicit inlined instance; null for a module.
+  Operation *scope = nullptr;
+  debug::InstanceOp instanceScope;
   debug::ModuleInfoOp info;
   const Hop *root;
   SmallVector<std::string> inlinePath;
@@ -500,6 +517,32 @@ struct Scope {
   SmallVector<Var> vars;
   std::string key;
 };
+
+static StringRef getScopeInstanceName(Operation *op) {
+  if (auto scope = dyn_cast<debug::ScopeOp>(op))
+    return scope.getInstanceName();
+  return cast<debug::InstanceOp>(op).getInstanceName();
+}
+
+static debug::ModuleOp getDebugModule(debug::InstanceOp instance) {
+  SymbolTableCollection symbols;
+  return symbols.lookupNearestSymbolFrom<debug::ModuleOp>(
+      instance, instance.getModuleRefAttr());
+}
+
+static StringAttr getScopeModuleName(Operation *op) {
+  if (auto scope = dyn_cast<debug::ScopeOp>(op))
+    return scope.getModuleNameAttr();
+  return getDebugModule(cast<debug::InstanceOp>(op)).getTypeNameAttr();
+}
+
+static json::Object getScopeExt(Scope &scope) {
+  if (scope.info)
+    return getExt(scope.info.getParamsAttr());
+  if (scope.instanceScope)
+    return getExt(getDebugModule(scope.instanceScope).getExtAttr());
+  return {};
+}
 
 /// The debug ops and instances of a module, by the `dbg.scope` they belong
 /// to. The module itself stands for no scope.
@@ -556,7 +599,9 @@ mlir::LogicalResult Emitter::collect() {
   for (auto module : top.getOps<hw::HWModuleOp>()) {
     auto &ops = moduleOps[module];
     auto getKey = [&](Value scope) -> Operation * {
-      return scope ? scope.getDefiningOp() : module;
+      if (!scope || scope.getDefiningOp<debug::CurrentScopeOp>())
+        return module;
+      return scope.getDefiningOp();
     };
     module.walk([&](Operation *op) {
       if (auto info = dyn_cast<debug::ModuleInfoOp>(op)) {
@@ -578,6 +623,8 @@ mlir::LogicalResult Emitter::collect() {
         ops.members[getKey(var.getScope())].push_back(op);
       } else if (auto scope = dyn_cast<debug::ScopeOp>(op)) {
         ops.members[getKey(scope.getScope())].push_back(op);
+      } else if (auto instance = dyn_cast<debug::InstanceOp>(op)) {
+        ops.members[getKey(instance.getScope())].push_back(op);
       } else if (auto inst = dyn_cast<hw::InstanceOp>(op)) {
         ops.members[getKey(inst.getScope())].push_back(op);
         instantiated.insert(inst.getModuleNameAttr().getAttr());
@@ -622,6 +669,8 @@ void Emitter::buildScopes() {
     absorb(scopes[i]);
 }
 
+static StringRef getClassName(Scope &scope);
+
 /// Collect the variables and instances of `scope`, including those of the
 /// transparent modules and scopes inside it.
 void Emitter::absorb(Scope &scope) {
@@ -643,18 +692,23 @@ void Emitter::absorb(Scope &scope) {
         continue;
       }
 
-      if (auto dbgScope = dyn_cast<debug::ScopeOp>(op)) {
-        auto info = ops.scopeInfos.lookup(dbgScope);
-        if (!info) {
-          worklist.push_back({dbgScope, hop});
+      if (isa<debug::ScopeOp, debug::InstanceOp>(op)) {
+        auto info = ops.scopeInfos.lookup(op);
+        auto instanceScope = dyn_cast<debug::InstanceOp>(op);
+        bool usedByInstance = llvm::any_of(op->getUsers(), [](Operation *user) {
+          return isa<hw::InstanceOp>(user);
+        });
+        if (!info && !instanceScope && !usedByInstance) {
+          worklist.push_back({op, hop});
           continue;
         }
         auto &child = scopes.emplace_back();
         child.module = scope.module;
-        child.scope = dbgScope;
+        child.scope = op;
+        child.instanceScope = instanceScope;
         child.info = info;
         child.root = hop;
-        child.key = dbgScope.getModuleName();
+        child.key = getScopeModuleName(op).getValue().str();
         // Inlined into a transparent module: the path goes through the
         // instances of that module.
         SmallVector<StringRef> names;
@@ -663,7 +717,7 @@ void Emitter::absorb(Scope &scope) {
         child.inlinePath = scope.inlinePath;
         for (auto name : llvm::reverse(names))
           child.inlinePath.push_back(name.str());
-        child.inlinePath.push_back(dbgScope.getInstanceName().str());
+        child.inlinePath.push_back(getScopeInstanceName(op).str());
         scope.items.push_back({op, hop, &child});
         continue;
       }
@@ -671,6 +725,21 @@ void Emitter::absorb(Scope &scope) {
       auto inst = cast<hw::InstanceOp>(op);
       auto *callee = symbols.lookup(inst.getModuleNameAttr().getAttr());
       if (auto *child = moduleScopes.lookup(callee)) {
+        bool currentScope = inst.getScope() &&
+                            inst.getScope()
+                                .getDefiningOp<debug::CurrentScopeOp>();
+        bool explicitOverlay = false;
+        if (scope.scope && !scope.info && inst.getScope()) {
+          StringRef scopeClass = getClassName(scope);
+          StringRef childClass = getClassName(*child);
+          explicitOverlay = scopeClass.empty() || childClass.empty() ||
+                            scopeClass != childClass;
+        }
+        if (currentScope || explicitOverlay) {
+          worklist.push_back(
+              {callee, addHop(callee, hop, getInstanceName(inst))});
+          continue;
+        }
         scope.items.push_back({op, hop, child});
         continue;
       }
@@ -726,6 +795,8 @@ void Emitter::addVars() {
 static StringRef getClassName(Scope &scope) {
   if (scope.info)
     return scope.info.getTypeName();
+  if (scope.instanceScope)
+    return getDebugModule(scope.instanceScope).getTypeName();
   if (auto ext = dyn_cast<hw::HWModuleExternOp>(scope.module))
     return ext.getSourceName().value_or("");
   if (auto ext = dyn_cast<sv::SVVerbatimModuleOp>(scope.module))
@@ -743,11 +814,10 @@ void Emitter::addKeys(Scope &scope) {
     json::Object type{{"kind", "module"}, {"module", child->key}};
     if (auto name = getClassName(*child); !name.empty())
       type["name"] = name;
-    if (child->info)
-      for (auto &entry : getExt(child->info.getParamsAttr()))
-        type[entry.first] = std::move(entry.second);
-    StringRef name = isa<debug::ScopeOp>(item.op)
-                         ? child->scope.getInstanceName()
+    for (auto &entry : getScopeExt(*child))
+      type[entry.first] = std::move(entry.second);
+    StringRef name = isa<debug::ScopeOp, debug::InstanceOp>(item.op)
+                         ? getScopeInstanceName(item.op)
                          : cast<hw::InstanceOp>(item.op).getInstanceName();
     scope.vars.push_back({"", name, types.add(std::move(type)),
                           item.op->getLoc(), std::nullopt, &item});
@@ -917,15 +987,16 @@ std::optional<std::string> Emitter::getXMRName(Value value, const Hop *hop) {
 
 void Emitter::emitOriginal(json::OStream &out, Scope &scope) {
   out.object([&] {
-    auto loc = scope.info ? scope.info.getLoc() : scope.module->getLoc();
+    auto loc = scope.info     ? scope.info.getLoc()
+               : scope.scope ? scope.scope->getLoc()
+                             : scope.module->getLoc();
     files.emitLoc(out, loc, /*emitted=*/false);
 
     // The top module has no instance whose type names its class.
     if (auto name = getClassName(scope); !name.empty())
       out.attribute("name", name);
-    if (scope.info)
-      for (auto &entry : getExt(scope.info.getParamsAttr()))
-        out.attribute(entry.first, std::move(entry.second));
+    for (auto &entry : getScopeExt(scope))
+      out.attribute(entry.first, std::move(entry.second));
 
     out.attributeObject("vars", [&] {
       for (auto &var : scope.vars)
@@ -1052,9 +1123,8 @@ void Emitter::emitProfiles(json::OStream &out) {
       if (StringRef(entry.first).starts_with("x-"))
         profiles.insert(entry.first.str());
   for (auto &scope : scopes)
-    if (scope.info)
-      for (auto &entry : getExt(scope.info.getParamsAttr()))
-        profiles.insert(entry.first.str());
+    for (auto &entry : getScopeExt(scope))
+      profiles.insert(entry.first.str());
 
   out.attributeArray("profiles", [&] {
     for (auto &profile : profiles)

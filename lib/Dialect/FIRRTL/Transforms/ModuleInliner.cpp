@@ -1845,6 +1845,13 @@ void Inliner::mapPortsToWires(StringRef prefix, InliningLevel &il,
 /// annotation contexts, and add it to the level.
 void Inliner::cloneAndRename(StringRef prefix, InliningLevel &il,
                              IRMapping &mapper, Operation &op) {
+  if (auto current = dyn_cast<debug::CurrentScopeOp>(op)) {
+    if (il.debugScope) {
+      mapper.map(current.getResult(), il.debugScope);
+      return;
+    }
+  }
+
   // Clone and rename.
   //
   // Annotations are copied verbatim: the walk only records which contexts own
@@ -2008,8 +2015,7 @@ LogicalResult Inliner::processInto(StringRef prefix, InliningLevel &il,
     // An instance moved here by an earlier inliner run keeps its scope.
     Value parentScope = il.debugScope;
     if (auto scope = instance.getScope())
-      if (auto clonedScope = mapper.lookupOrNull(scope))
-        parentScope = clonedScope;
+      parentScope = mapper.lookupOrDefault(scope);
     createDebugScope(childIL, instance, parentScope);
 
     // Create the wire mapping for results + ports.
@@ -2087,6 +2093,10 @@ LogicalResult Inliner::processInstances(FModuleOp module, bool flatten) {
 
 void Inliner::createDebugScope(InliningLevel &il, InstanceOp instance,
                                Value parentScope) {
+  if (instance.getScope()) {
+    il.debugScope = parentScope;
+    return;
+  }
   if (!emitDebugInfo)
     return;
   auto op = debug::ScopeOp::create(
