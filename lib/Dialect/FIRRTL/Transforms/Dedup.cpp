@@ -333,9 +333,11 @@ private:
 
     update(op->getName());
 
-    // Record the uses for later hashing.
-    for (auto &operand : op->getOpOperands())
-      update(operand);
+    // Record the uses for later hashing. A FIRRTL instance's only operand is
+    // its optional debug scope; hardware ports are represented by results.
+    if (!isa<InstanceOp>(op))
+      for (auto &operand : op->getOpOperands())
+        update(operand);
 
     // This happens after the numbering above, as it uses blockarg numbering
     // for inner symbols.
@@ -790,14 +792,21 @@ struct Equivalence {
       data.map.map(aValue, bValue);
     }
 
-    // Operations operands.
-    if (a->getNumOperands() != b->getNumOperands()) {
+    // A FIRRTL instance's only operand is its optional debug scope. Hardware
+    // ports are results and are checked separately.
+    auto aOperands = a->getOperands();
+    auto bOperands = b->getOperands();
+    if (isa<InstanceOp>(a)) {
+      aOperands = aOperands.take_front(0);
+      bOperands = bOperands.take_front(0);
+    }
+    if (aOperands.size() != bOperands.size()) {
       diag.attachNote(a->getLoc())
           << "operations have different number of operands";
       diag.attachNote(b->getLoc()) << "second operation here";
       return failure();
     }
-    for (auto operandPair : llvm::zip(a->getOperands(), b->getOperands())) {
+    for (auto operandPair : llvm::zip(aOperands, bOperands)) {
       auto &aValue = std::get<0>(operandPair);
       auto &bValue = std::get<1>(operandPair);
       if (bValue != data.map.lookup(aValue)) {
