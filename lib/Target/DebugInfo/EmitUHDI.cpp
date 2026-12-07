@@ -559,7 +559,7 @@ struct Emitter {
   void absorb(Scope &scope);
   void addVars();
   void addKeys(Scope &scope);
-  void emit(json::OStream &out);
+  void emit(json::OStream &out, unsigned indent);
 
   void emitOriginal(json::OStream &out, Scope &scope);
   void emitBinding(json::OStream &out, Scope &scope);
@@ -569,6 +569,7 @@ struct Emitter {
 
   json::Value getValue(Value value, const Hop *hop);
   json::Value getLeafValue(Value value, const Hop *hop);
+  json::Value getExprValue(Value value, const Hop *hop);
   std::optional<std::string> getXMRName(Value value, const Hop *hop);
   const Hop *addHop(Operation *module, const Hop *parent, StringRef instName);
 
@@ -585,6 +586,8 @@ struct Emitter {
   llvm::StringMap<std::string> originals;
   TypeTable types;
   FileTable files;
+  /// Whether any binding needed the `expr` profile.
+  bool usesExpressions = false;
 };
 } // namespace
 
@@ -722,9 +725,9 @@ void Emitter::absorb(Scope &scope) {
       auto inst = cast<hw::InstanceOp>(op);
       auto *callee = symbols.lookup(inst.getModuleNameAttr().getAttr());
       if (auto *child = moduleScopes.lookup(callee)) {
-        bool currentScope = inst.getScope() &&
-                            inst.getScope()
-                                .getDefiningOp<debug::CurrentScopeOp>();
+        bool currentScope =
+            inst.getScope() &&
+            inst.getScope().getDefiningOp<debug::CurrentScopeOp>();
         bool explicitOverlay = false;
         if (scope.scope && inst.getScope()) {
           StringRef scopeClass = getClassName(scope);
@@ -883,7 +886,7 @@ json::Value Emitter::getValue(Value root, const Hop *hop) {
         elements.push_back(values.at(element));
       result = std::move(elements);
     } else {
-      result = getLeafValue(value, hop);
+      result = getExprValue(value, hop);
     }
     values.try_emplace(value, std::move(result));
   });
@@ -920,8 +923,122 @@ json::Value Emitter::getLeafValue(Value value, const Hop *hop) {
                           {"lo", lowBit}};
   }
 
-  // Expressions (`$op`) are not emitted: no signal holds the value.
+  // A bit of a named signal, i.e. an extract that lands on one. Otherwise
+  // the leaf is an expression and is described by getExprValue.
   return getOptimizedOut();
+}
+
+/// The value of a leaf that no signal holds: a comb expression over the
+/// values of its operands, or `$optimized_out` if it cannot be described.
+json::Value Emitter::getExprValue(Value value, const Hop *hop) {
+  auto get = [&](Value operand) { return getExprValue(operand, hop); };
+  json::Value leaf = getLeafValue(value, hop);
+  auto *leafObj = leaf.getAsObject();
+  if (!leafObj || leafObj->find("$optimized_out") == leafObj->end()) {
+    return leaf;
+  }
+
+  auto *op = value.getDefiningOp();
+  if (!op)
+    return leaf;
+
+  if (auto concat = dyn_cast<comb::ConcatOp>(op)) {
+    json::Array args;
+    for (auto operand : concat.getOperands())
+      args.push_back(get(operand));
+    usesExpressions = true;
+    return json::Object{{"$op", "{}"}, {"args", std::move(args)}};
+  }
+  if (auto replicate = dyn_cast<comb::ReplicateOp>(op)) {
+    usesExpressions = true;
+    return json::Object{{"$op", "R{}"},
+                        {"args", json::Array{replicate.getMultiple(),
+                                             get(replicate.getInput())}}};
+  }
+  auto width = hw::getBitWidth(value.getType());
+  if (auto extract = dyn_cast<comb::ExtractOp>(op)) {
+    if (width <= 0)
+      return leaf;
+    return json::Object{{"$op", "[]"},
+                        {"args", json::Array{get(extract.getInput()),
+                                             extract.getLowBit() + width - 1,
+                                             extract.getLowBit()}}};
+  }
+
+  bool signedOperands = isa<comb::DivSOp, comb::ModSOp, comb::ShrSOp>(op);
+  auto opcode = llvm::TypeSwitch<mlir::Operation *, llvm::StringRef>(op)
+                    .Case<comb::AndOp>([](auto) { return "&"; })
+                    .Case<comb::OrOp>([](auto) { return "|"; })
+                    .Case<comb::XorOp, comb::ParityOp>([](auto) { return "^"; })
+                    .Case<comb::AddOp>([](auto) { return "+"; })
+                    .Case<comb::SubOp>([](auto) { return "-"; })
+                    .Case<comb::MulOp>([](auto) { return "*"; })
+                    .Case<comb::DivUOp, comb::DivSOp>([](auto) { return "/"; })
+                    .Case<comb::ModUOp, comb::ModSOp>([](auto) { return "%"; })
+                    .Case<comb::ShlOp>([](auto) { return "<<"; })
+                    .Case<comb::ShrUOp>([](auto) { return ">>"; })
+                    .Case<comb::ShrSOp>([](auto) { return ">>>"; })
+                    .Case<comb::MuxOp>([](auto) { return "?:"; })
+                    .Default(llvm::StringRef());
+  if (auto cmp = dyn_cast<comb::ICmpOp>(op)) {
+    switch (cmp.getPredicate()) {
+    case comb::ICmpPredicate::eq:
+      opcode = "==";
+      break;
+    case comb::ICmpPredicate::ne:
+      opcode = "!=";
+      break;
+    case comb::ICmpPredicate::ceq:
+      opcode = "===";
+      break;
+    case comb::ICmpPredicate::cne:
+      opcode = "!==";
+      break;
+    case comb::ICmpPredicate::weq:
+      opcode = "==?";
+      break;
+    case comb::ICmpPredicate::wne:
+      opcode = "!=?";
+      break;
+    case comb::ICmpPredicate::slt:
+      signedOperands = true;
+      [[fallthrough]];
+    case comb::ICmpPredicate::ult:
+      opcode = "<";
+      break;
+    case comb::ICmpPredicate::sle:
+      signedOperands = true;
+      [[fallthrough]];
+    case comb::ICmpPredicate::ule:
+      opcode = "<=";
+      break;
+    case comb::ICmpPredicate::sgt:
+      signedOperands = true;
+      [[fallthrough]];
+    case comb::ICmpPredicate::ugt:
+      opcode = ">";
+      break;
+    case comb::ICmpPredicate::sge:
+      signedOperands = true;
+      [[fallthrough]];
+    case comb::ICmpPredicate::uge:
+      opcode = ">=";
+      break;
+    }
+  }
+  if (!opcode.empty()) {
+    json::Array args;
+    for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
+      auto arg = get(operand);
+      if (signedOperands && (!isa<comb::ShrSOp>(op) || index == 0))
+        arg = json::Object{{"$op", "$signed"},
+                           {"args", json::Array{std::move(arg)}}};
+      args.push_back(std::move(arg));
+    }
+    usesExpressions = true;
+    return json::Object{{"$op", opcode}, {"args", std::move(args)}};
+  }
+  return leaf;
 }
 
 /// The signal that an XMR read in a transparent module names, as a path from
@@ -988,7 +1105,7 @@ std::optional<std::string> Emitter::getXMRName(Value value, const Hop *hop) {
 
 void Emitter::emitOriginal(json::OStream &out, Scope &scope) {
   out.object([&] {
-    auto loc = scope.info     ? scope.info.getLoc()
+    auto loc = scope.info    ? scope.info.getLoc()
                : scope.scope ? scope.scope->getLoc()
                              : scope.module->getLoc();
     files.emitLoc(out, loc, /*emitted=*/false);
@@ -1119,6 +1236,8 @@ void Emitter::emitGenerated(json::OStream &out) {
 void Emitter::emitProfiles(json::OStream &out) {
   // std::set: the profiles are emitted sorted.
   std::set<std::string> profiles;
+  if (usesExpressions)
+    profiles.insert("expr");
   for (auto &type : types.types)
     for (auto &entry : *type.getAsObject())
       if (StringRef(entry.first).starts_with("x-"))
@@ -1133,7 +1252,18 @@ void Emitter::emitProfiles(json::OStream &out) {
   });
 }
 
-void Emitter::emit(json::OStream &out) {
+void Emitter::emit(json::OStream &out, unsigned indent) {
+  // The `expr` profile is known only once the bindings resolve, so resolve
+  // them first and splice the pre-rendered array into the document.
+  std::string bindings;
+  {
+    llvm::raw_string_ostream stream(bindings);
+    json::OStream bindingStream(stream, indent);
+    bindingStream.array([&] {
+      for (auto &scope : scopes)
+        emitBinding(bindingStream, scope);
+    });
+  }
   out.object([&] {
     out.attribute("uhdi", "0.1");
     out.attribute("producer", getCirctVersion());
@@ -1155,10 +1285,9 @@ void Emitter::emit(json::OStream &out) {
       }
     });
     emitGenerated(out);
-    out.attributeArray("bindings", [&] {
-      for (auto &scope : scopes)
-        emitBinding(out, scope);
-    });
+    out.attributeBegin("bindings");
+    out.rawValue(bindings);
+    out.attributeEnd();
     // Files come last: the sections above number them as they meet them.
     out.attributeArray("files", [&] {
       for (auto &file : files.paths)
@@ -1197,7 +1326,7 @@ mlir::LogicalResult circt::debug::emitUHDI(mlir::Operation *op,
     emitter.addKeys(*scope);
 
   json::OStream out(os, indent);
-  emitter.emit(out);
+  emitter.emit(out, indent);
   os << "\n";
   return mlir::success();
 }
