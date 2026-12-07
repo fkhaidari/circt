@@ -9,10 +9,32 @@
 #include "circt/Dialect/Debug/DebugOps.h"
 #include "mlir/IR/OpImplementation.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringExtras.h"
 
 using namespace circt;
 using namespace debug;
 using namespace mlir;
+
+static bool isExtLanguage(StringRef lang) {
+  return !lang.empty() && llvm::isLower(lang.front()) &&
+         llvm::all_of(lang, [](char c) {
+           return llvm::isLower(c) || llvm::isDigit(c) || c == '_';
+         });
+}
+
+static LogicalResult verifyExt(Operation *op, DictionaryAttr ext) {
+  if (!ext)
+    return success();
+  for (auto entry : ext) {
+    auto lang = entry.getName().getValue();
+    if (!isExtLanguage(lang))
+      return op->emitOpError("ext key '")
+             << lang << "' is not a lowercase language name";
+    if (!isa<StringAttr>(entry.getValue()))
+      return op->emitOpError("ext value of '") << lang << "' must be a string";
+  }
+  return success();
+}
 
 //===----------------------------------------------------------------------===//
 // StructOp
@@ -131,6 +153,16 @@ void ArrayOp::print(OpAsmPrinter &printer) {
 
 #define GET_OP_CLASSES
 #include "circt/Dialect/Debug/Debug.cpp.inc"
+
+//===----------------------------------------------------------------------===//
+// InstanceOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult InstanceOp::verify() {
+  if (auto name = getModuleNameAttr(); name && name.empty())
+    return emitOpError("has an empty module name");
+  return verifyExt(*this, getExtAttr());
+}
 
 //===----------------------------------------------------------------------===//
 // ValueOp

@@ -69,6 +69,7 @@ struct PrefixingInliner : public InlinerInterface {
   hw::InnerRefAttr instanceRef;
   /// Debug scope of the inlined instance, or null if none was created.
   Value debugScope;
+  bool ownsDebugScope;
   bool debugScopeUsed = false;
   SmallVector<InstanceOp> scopedInstances;
 
@@ -77,11 +78,13 @@ struct PrefixingInliner : public InlinerInterface {
                    HWModuleOp sourceModule,
                    DenseMap<StringAttr, StringAttr> *symMapping,
                    mlir::AttrTypeReplacer *replacer, HierPathTable *pathsTable,
-                   hw::InnerRefAttr instanceRef, Value debugScope)
+                   hw::InnerRefAttr instanceRef, Value debugScope,
+                   bool ownsDebugScope)
       : InlinerInterface(context), prefix(prefix), ns(ns),
         parentModule(parentModule), sourceModule(sourceModule),
         symMapping(symMapping), replacer(replacer), pathsTable(pathsTable),
-        instanceRef(instanceRef), debugScope(debugScope) {}
+        instanceRef(instanceRef), debugScope(debugScope),
+        ownsDebugScope(ownsDebugScope) {}
 
   bool isLegalToInline(Region *dest, Region *src, bool wouldBeCloned,
                        IRMapping &valueMapping) const override {
@@ -102,6 +105,14 @@ struct PrefixingInliner : public InlinerInterface {
       iterator_range<Region::iterator> inlinedBlocks) override {
     for (Block &block : inlinedBlocks)
       block.walk([&](Operation *op) {
+        if (auto current = dyn_cast<debug::CurrentScopeOp>(op)) {
+          if (debugScope) {
+            current.replaceAllUsesWith(debugScope);
+            current.erase();
+            debugScopeUsed = true;
+            return;
+          }
+        }
         // Debug operations are placed in the instance's scope instead of
         // being renamed.
         if (updateDebugScope(op))
@@ -137,6 +148,10 @@ struct PrefixingInliner : public InlinerInterface {
       debugScopeUsed |= update(infoOp);
       return true;
     }
+    if (auto instOp = dyn_cast<debug::InstanceOp>(op)) {
+      debugScopeUsed |= update(instOp);
+      return true;
+    }
     if (auto instOp = dyn_cast<InstanceOp>(op))
       if (update(instOp))
         scopedInstances.push_back(instOp);
@@ -150,7 +165,7 @@ struct PrefixingInliner : public InlinerInterface {
     if (!debugScopeUsed)
       for (auto inst : scopedInstances)
         inst.getScopeMutable().clear();
-    if (debugScope.use_empty())
+    if (ownsDebugScope && debugScope.use_empty())
       debugScope.getDefiningOp()->erase();
   }
 
@@ -366,16 +381,22 @@ void FlattenModulesPass::runOnOperation() {
           instanceRef = inst.getInnerRef();
 
         // Scope for the debug info of the inlined body. It is erased below
-        // if nothing ended up in it.
+        // if nothing ended up in it. An explicit scope on the instance is
+        // used as-is instead of creating a new one.
         OpBuilder builder(inst);
-        auto debugScope = debug::ScopeOp::create(
-            builder, inst.getLoc(), inst.getInstanceNameAttr(),
-            module.getModuleNameAttr(), inst.getScope());
+        Value debugScope = inst.getScope();
+        bool ownsDebugScope = false;
+        if (!debugScope) {
+          debugScope = debug::ScopeOp::create(
+              builder, inst.getLoc(), inst.getInstanceNameAttr(),
+              module.getModuleNameAttr(), inst.getScope());
+          ownsDebugScope = true;
+        }
 
-        PrefixingInliner inliner(&getContext(), inst.getInstanceName(),
-                                 nsPtr.get(), parentModule, module,
-                                 &oldToNewInnerSyms, &instanceReplacer,
-                                 &pathsTable, instanceRef, debugScope);
+        PrefixingInliner inliner(
+            &getContext(), inst.getInstanceName(), nsPtr.get(), parentModule,
+            module, &oldToNewInnerSyms, &instanceReplacer, &pathsTable,
+            instanceRef, debugScope, ownsDebugScope);
 
         if (failed(mlir::inlineRegion(inliner, config.getCloneCallback(),
                                       &module.getBody(), inst, inst.getInputs(),

@@ -148,6 +148,19 @@ frontend intrinsics, only modules that nothing instantiates are scopes, and
 everything under them is hoisted. Whether it should add an empty
 `dbg.moduleinfo ""` to every module without one is open.
 
+### Instance scopes and outlining
+
+Both `firrtl.instance` and `hw.instance` accept an optional `scope` operand.
+Use `dbg.scope` for a named scope, or `dbg.instance` to include class metadata.
+For example, `%s = dbg.instance "alu", "Alu"` names the source instance and its
+module. Passing `scope %s` to the hardware instance retains the source scope
+through renaming and inlining.
+
+Outlining can introduce a hardware boundary inside one source scope. Pass the
+result of `dbg.current_scope` to the new instance at its creation site. A
+variable `x` outlined into instance `u` remains in the parent scope, with a
+binding to the physical signal under `u`.
+
 ### External module classes
 
 `circt.DebugSourceNameAnnotation` with a `name` field targets a local
