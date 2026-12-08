@@ -1,6 +1,6 @@
 // RUN: circt-opt --split-input-file --pass-pipeline='builtin.module(firrtl.circuit(firrtl-lower-types))' %s | FileCheck %s --check-prefix=TYPES
 // RUN: circt-opt --split-input-file --pass-pipeline='builtin.module(firrtl.circuit(firrtl-lower-signatures))' %s | FileCheck %s --check-prefix=SIG
-// RUN: circt-opt --split-input-file --pass-pipeline='builtin.module(firrtl-imdeadcodeelim)' %s | FileCheck %s --check-prefix=IMDCE
+// RUN: circt-opt --split-input-file --pass-pipeline='builtin.module(firrtl.circuit(firrtl-imdeadcodeelim))' %s | FileCheck %s --check-prefix=IMDCE
 // RUN: circt-opt --split-input-file -firrtl-add-seqmem-ports %s | FileCheck %s --check-prefix=SEQMEM
 
 // Passes that rebuild an instance keep its debug scope operand. Every instance

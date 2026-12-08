@@ -24,8 +24,8 @@ hw.module private @ConstPort(in %k: i8, in %x: i8, out out: i8) {
 }
 
 // eliminate-inout-ports: PortConverter replaces the inout port.
-hw.module private @InOut(in %a: !hw.inout<i42>, out out: i42) {
-  %0 = sv.read_inout %a : !hw.inout<i42>
+hw.module private @InOut(in %a: !sv.net<i42>, out out: i42) {
+  %0 = sv.read_inout %a : !sv.net<i42>
   hw.output %0 : i42
 }
 
@@ -57,8 +57,8 @@ hw.module @Top(in %in: !S, in %d: i1, in %x: i8, in %clk: !seq.clock, out out: i
   %o = hw.instance "c" @Child(in: %in: !S, dead: %d: i1) -> (out: i1) scope %s
   %c5 = hw.constant 5 : i8
   %k = hw.instance "k" @ConstPort(k: %c5: i8, x: %x: i8) -> (out: i8) scope %s
-  %w = sv.wire : !hw.inout<i42>
-  %io = hw.instance "io" @InOut(a: %w: !hw.inout<i42>) -> (out: i42) scope %s
+  %w = sv.wire : !sv.net<i42>
+  %io = hw.instance "io" @InOut(a: %w: !sv.net<i42>) -> (out: i42) scope %s
   %r = hw.instance "r" @Reg(clk: %clk: !seq.clock, in: %x: i8) -> (out: i8) scope %s
   %t = hw.instance "t" @Taint(x: %x: i8) -> (y: i8) scope %s
   hw.output %o, %k, %io, %r, %t : i1, i8, i42, i8, i8
