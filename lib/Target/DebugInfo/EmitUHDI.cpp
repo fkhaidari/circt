@@ -79,7 +79,7 @@ static std::optional<StringRef> getOutputPortName(Value value) {
 
 static std::optional<StringRef> getDeclaredName(Operation *op) {
   if (!isa_and_nonnull<hw::WireOp, sv::WireOp, sv::RegOp, sv::LogicOp,
-                       seq::FirRegOp>(op))
+                       sv::VarOp, seq::FirRegOp>(op))
     return std::nullopt;
 
   if (auto name = op->getAttrOfType<mlir::StringAttr>("hw.verilogName");
