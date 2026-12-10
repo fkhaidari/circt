@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "circt/Analysis/FIRRTLInstanceInfo.h"
+#include "circt/Dialect/Debug/DebugOps.h"
 #include "circt/Dialect/Emit/EmitOps.h"
 #include "circt/Dialect/FIRRTL/AnnotationDetails.h"
 #include "circt/Dialect/FIRRTL/FIRRTLAnnotationHelper.h"
@@ -175,6 +176,33 @@ struct ExtractInstancesPass
   bool moveDut;
 };
 } // end anonymous namespace
+
+/// Rebuild a module-local scope chain at the new instantiation site.
+static Value relocateScope(OpBuilder &builder, Value scope, Value parent) {
+  SmallVector<Operation *> chain;
+  while (scope) {
+    auto *op = scope.getDefiningOp();
+    if (isa_and_nonnull<debug::CurrentScopeOp>(op))
+      break;
+    if (auto inst = dyn_cast_or_null<debug::InstanceOp>(op))
+      scope = inst.getScope();
+    else if (auto block = dyn_cast_or_null<debug::ScopeOp>(op))
+      scope = block.getScope();
+    else
+      return parent;
+    chain.push_back(op);
+  }
+  for (auto *op : llvm::reverse(chain)) {
+    auto *copy = builder.clone(*op);
+    if (auto inst = dyn_cast<debug::InstanceOp>(copy))
+      inst.getScopeMutable().assign(parent ? ValueRange(parent) : ValueRange{});
+    else
+      cast<debug::ScopeOp>(copy).getScopeMutable().assign(
+          parent ? ValueRange(parent) : ValueRange{});
+    parent = copy->getResult(0);
+  }
+  return parent;
+}
 
 /// Emit the annotated source code for black boxes in a circuit.
 void ExtractInstancesPass::runOnOperation() {
@@ -689,7 +717,10 @@ void ExtractInstancesPass::extractInstances() {
       if (newParentInst.getInnerSymAttr())
         innerRefToInstances[getInnerRefTo(newParentInst)] = newParentInst;
 
+      // The debug scope stays in the old parent. The moved instance falls back
+      // to its new parent in the debug info.
       auto newInst = cast<InstanceOp>(inst->clone());
+      newInst.getScopeMutable().clear();
 
       // Ensure that the `inner_sym` of the instance is unique within the parent
       // module we're extracting it to.
@@ -704,6 +735,19 @@ void ExtractInstancesPass::extractInstances() {
       // Add the moved instance and hook it up to the added ports.
       ImplicitLocOpBuilder builder(inst.getLoc(), newParentInst);
       builder.setInsertionPointAfter(newParentInst);
+      if (auto scope = inst.getScope()) {
+        Value parentScope = newParentInst.getScope();
+        if (!parentScope) {
+          builder.setInsertionPoint(newParentInst);
+          parentScope = debug::ScopeOp::create(
+              builder, inst.getLoc(), newParentInst.getNameAttr(),
+              newParentInst.getModuleNameAttr().getAttr(), Value{});
+          newParentInst.getScopeMutable().assign(parentScope);
+          builder.setInsertionPointAfter(newParentInst);
+        }
+        newInst.getScopeMutable().assign(
+            relocateScope(builder, scope, parentScope));
+      }
       builder.insert(newInst);
       if (newParentInst.getInnerSymAttr())
         innerRefToInstances[getInnerRefTo(newInst)] = newInst;
@@ -1053,6 +1097,12 @@ void ExtractInstancesPass::groupInstances() {
         NameKindEnum::DroppableName, ArrayRef<Attribute>{},
         /*portAnnotations=*/ArrayRef<Attribute>{}, /*lowerToBind=*/false,
         /*doNotPrint=*/false, hw::InnerSymAttr::get(wrapperInstName));
+    if (llvm::any_of(insts,
+                     [](InstanceOp inst) { return bool(inst.getScope()); })) {
+      builder.setInsertionPoint(wrapperInst);
+      auto scope = debug::CurrentScopeOp::create(builder, wrapper.getLoc());
+      wrapperInst.getScopeMutable().assign(scope.getResult());
+    }
     unsigned portIdx = 0;
     for (auto inst : insts)
       for (auto result : inst.getResults())
@@ -1063,6 +1113,10 @@ void ExtractInstancesPass::groupInstances() {
     portIdx = 0;
     builder.setInsertionPointToStart(wrapper.getBodyBlock());
     for (auto inst : insts) {
+      if (Value scope = inst.getScope()) {
+        auto root = debug::CurrentScopeOp::create(builder, inst.getLoc());
+        inst.getScopeMutable().assign(relocateScope(builder, scope, root));
+      }
       inst->remove();
       builder.insert(inst);
       for (auto result : inst.getResults()) {
