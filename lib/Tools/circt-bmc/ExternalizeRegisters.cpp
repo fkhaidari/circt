@@ -181,9 +181,10 @@ void ExternalizeRegistersPass::runOnOperation() {
           auto newInst = InstanceOp::create(
               builder, instanceOp.getLoc(), resTypes,
               instanceOp.getInstanceNameAttr(), instanceOp.getModuleNameAttr(),
-              instanceOp.getInputs(), builder.getArrayAttr(argNames),
-              builder.getArrayAttr(resultNames), instanceOp.getParametersAttr(),
-              instanceOp.getInnerSymAttr(), instanceOp.getDoNotPrintAttr());
+              instanceOp.getInputs(), instanceOp.getScope(),
+              builder.getArrayAttr(argNames), builder.getArrayAttr(resultNames),
+              instanceOp.getParametersAttr(), instanceOp.getInnerSymAttr(),
+              instanceOp.getDoNotPrintAttr());
           for (auto [output, name] :
                zip(newInst->getResults().take_back(newOutputs.size()),
                    newOutputNames))
@@ -236,7 +237,6 @@ LogicalResult ExternalizeRegistersPass::externalizeReg(
 
   // Replace the register with newInput and newOutput
   auto newInput = module.appendInput(newInputName, regType).second;
-  result.replaceAllUsesWith(newInput);
   if (reset) {
     if (isAsync) {
       // Async reset
@@ -251,6 +251,9 @@ LogicalResult ExternalizeRegistersPass::externalizeReg(
     // No reset
     module.appendOutput(newOutputName, next);
   }
+  // Replace uses after appending the next-state logic so any self-looping
+  // register references in `next`, `reset`, or `resetValue` are updated too.
+  result.replaceAllUsesWith(newInput);
 
   return success();
 }

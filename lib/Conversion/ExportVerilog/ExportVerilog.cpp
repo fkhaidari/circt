@@ -20,6 +20,7 @@
 #include "circt/Dialect/Comb/CombDialect.h"
 #include "circt/Dialect/Comb/CombVisitors.h"
 #include "circt/Dialect/Debug/DebugDialect.h"
+#include "circt/Dialect/Debug/DebugOps.h"
 #include "circt/Dialect/Emit/EmitOps.h"
 #include "circt/Dialect/HW/HWAttributes.h"
 #include "circt/Dialect/HW/HWOps.h"
@@ -872,6 +873,11 @@ static BlockStatementCount countStatements(Block &block) {
               return 2;
             })
             .Case<IfDefOp, IfDefProceduralOp>([&](auto) { return 3; })
+            .Case<LocalParamOp, VarOp>([&](auto) {
+              // A declaration cannot stand alone as a procedural statement.
+              // Count it as two statements to force a begin/end block.
+              return 2;
+            })
             .Case<OutputOp>([&](OutputOp oop) {
               // Skip single-use instance outputs, they don't get statements.
               // Keep this synchronized with visitStmt(InstanceOp,OutputOp).
@@ -1186,23 +1192,7 @@ public:
     assert(!state.pendingNewline);
     state.pendingNewline = true;
   }
-
-  void startStatement() { emitPendingNewlineIfNeeded(); }
-
-private:
-  void operator=(const EmitterBase &) = delete;
-  EmitterBase(const EmitterBase &) = delete;
-};
-} // end anonymous namespace
-
-template <typename PPS>
-void EmitterBase::emitTextWithSubstitutions(
-    PPS &ps, StringRef string, Operation *op,
-    llvm::function_ref<void(Value)> operandEmitter, ArrayAttr symAttrs) {
-
-  // Perform operand substitions as we emit the line string.  We turn {{42}}
-  // into the value of operand 42.
-  auto namify = [&](Attribute sym, HWSymbolCache::Item item) {
+  StringRef namify(Operation *op, Attribute sym, HWSymbolCache::Item item) {
     // CAVEAT: These accesses can reach into other modules through inner name
     // references, which are currently being processed. Do not add those remote
     // operations to this module's `names`, which is reserved for things named
@@ -1221,7 +1211,40 @@ void EmitterBase::emitTextWithSubstitutions(
       emitError(op, "cannot get name for symbol ") << sym;
     }
     return StringRef("<INVALID>");
-  };
+  }
+
+  template <typename PPS>
+  void emitHierarchicalPath(PPS &ps, ArrayRef<Attribute> namepath,
+                            Operation *op, StringRef sep) {
+    for (auto [index, sym] : llvm::enumerate(namepath)) {
+      if (index > 0) {
+        if (sep.empty())
+          ps << ".";
+        else
+          ps << PPExtString(sep);
+      }
+      auto innerRef = cast<InnerRefAttr>(sym);
+      auto ref = state.symbolCache.getInnerDefinition(innerRef.getModule(),
+                                                      innerRef.getName());
+      ps << PPExtString(namify(op, innerRef, ref));
+    }
+  }
+
+  void startStatement() { emitPendingNewlineIfNeeded(); }
+
+private:
+  void operator=(const EmitterBase &) = delete;
+  EmitterBase(const EmitterBase &) = delete;
+};
+} // end anonymous namespace
+
+template <typename PPS>
+void EmitterBase::emitTextWithSubstitutions(
+    PPS &ps, StringRef string, Operation *op,
+    llvm::function_ref<void(Value)> operandEmitter, ArrayAttr symAttrs) {
+
+  // Perform operand substitions as we emit the line string.  We turn {{42}}
+  // into the value of operand 42.
 
   // Scan 'line' for a substitution, emitting any non-substitution prefix,
   // then the mentioned operand, chopping the relevant text off 'line' and
@@ -1287,25 +1310,16 @@ void EmitterBase::emitTextWithSubstitutions(
         if (auto fsym = dyn_cast<FlatSymbolRefAttr>(sym)) {
           if (auto *symOp = state.symbolCache.getDefinition(fsym)) {
             if (auto globalRef = dyn_cast<HierPathOp>(symOp)) {
-              auto namepath = globalRef.getNamepathAttr().getValue();
-              for (auto [index, sym] : llvm::enumerate(namepath)) {
-                // Emit the seperator string.
-                if (index > 0)
-                  ps << (fmtOptsStr.empty() ? "." : fmtOptsStr);
-
-                auto innerRef = cast<InnerRefAttr>(sym);
-                auto ref = state.symbolCache.getInnerDefinition(
-                    innerRef.getModule(), innerRef.getName());
-                ps << namify(innerRef, ref);
-              }
+              emitHierarchicalPath(ps, globalRef.getNamepathAttr().getValue(),
+                                   op, fmtOptsStr);
             } else {
-              symVerilogName = namify(sym, symOp);
+              symVerilogName = namify(op, sym, symOp);
             }
           }
         } else if (auto isym = dyn_cast<InnerRefAttr>(sym)) {
           auto symOp = state.symbolCache.getInnerDefinition(isym.getModule(),
                                                             isym.getName());
-          symVerilogName = namify(sym, symOp);
+          symVerilogName = namify(op, sym, symOp);
         }
         if (!symVerilogName.empty())
           ps << PPExtString(symVerilogName);
@@ -3007,7 +3021,7 @@ SubExprInfo ExprEmitter::visitSV(XMROp op) {
   return {Selection, IsUnsigned};
 }
 
-// TODO: This shares a lot of code with the getNameRemotely mtehod. Combine
+// TODO: This shares a lot of code with the getNameRemotely method. Combine
 // these to share logic.
 SubExprInfo ExprEmitter::visitSV(XMRRefOp op) {
   if (hasSVAttributes(op))
@@ -3019,17 +3033,8 @@ SubExprInfo ExprEmitter::visitSV(XMRRefOp op) {
   auto *module = state.symbolCache.getDefinition(
       cast<InnerRefAttr>(namepath.front()).getModule());
   ps << PPExtString(getSymOpName(module));
-  for (auto sym : namepath) {
-    ps << ".";
-    auto innerRef = cast<InnerRefAttr>(sym);
-    auto ref = state.symbolCache.getInnerDefinition(innerRef.getModule(),
-                                                    innerRef.getName());
-    if (ref.hasPort()) {
-      ps << PPExtString(getPortVerilogName(ref.getOp(), ref.getPort()));
-      continue;
-    }
-    ps << PPExtString(getSymOpName(ref.getOp()));
-  }
+  ps << ".";
+  emitHierarchicalPath(ps, namepath, op, ".");
   auto leaf = op.getVerbatimSuffixAttr();
   if (leaf && leaf.size())
     ps << PPExtString(leaf);
@@ -6202,7 +6207,7 @@ void StmtEmitter::emitStatement(Operation *op) {
 }
 
 /// Given an operation corresponding to a VerilogExpression, determine whether
-/// it is safe to emit inline into a 'localparam' or 'automatic logic' varaible
+/// it is safe to emit inline into a 'localparam' or 'automatic logic' variable
 /// initializer in a procedural region.
 ///
 /// We can't emit exprs inline when they refer to something else that can't be
@@ -7388,8 +7393,8 @@ void SharedEmitterState::gatherFiles(bool separateModules) {
         .Case<om::ClassLike>([&](auto op) {
           symbolCache.addDefinition(op.getSymNameAttr(), op);
         })
-        .Case<om::ConstantOp>([&](auto op) {
-          // Constant ops might reference symbols, skip them.
+        .Case<om::ConstantOp, debug::ModuleOp>([](auto) {
+          // Metadata definitions do not produce Verilog.
         })
         .Default([&](auto *) {
           op.emitError("unknown operation (SharedEmitterState::gatherFiles)");
